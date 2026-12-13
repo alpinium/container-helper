@@ -1,0 +1,94 @@
+name: CI
+
+# Every push builds and smoke-tests container-helper on Linux amd64 and arm64 (SPEC.md N-03).
+# A pushed tag v* additionally publishes a GitHub release with both binaries.
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (linux-${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      CC: gcc-14
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-14 make
+
+      - name: Build
+        run: make
+
+      - name: Unit tests
+        run: make test
+
+      - name: Smoke tests
+        run: make smoke
+
+      - name: Check tag matches CH_VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          ver="$(./bin/container-helper --version | awk '{print $2}')"
+          if [ "$tag" != "$ver" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match program version $ver (include/version.h)"
+            exit 1
+          fi
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp bin/container-helper dist/container-helper-linux-${{ matrix.arch }}
+          strip dist/container-helper-linux-${{ matrix.arch }}
+          file dist/container-helper-linux-${{ matrix.arch }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: container-helper-linux-${{ matrix.arch }}
+          path: dist/container-helper-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  release:
+    name: release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Git tag is vX.Y.Z, the release title shows the plain version X.Y.Z.
+          version="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "container-helper $version" \
+            --generate-notes \
+            --verify-tag \
+            dist/container-helper-linux-amd64 \
+            dist/container-helper-linux-arm64
